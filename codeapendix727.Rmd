@@ -1,0 +1,794 @@
+---
+title: 'The 2026 Midterm Elections: An Analysis of Discourse and Sentiment on Political
+  Subreddits'
+author: "Aya Hussein and Laura Levine"
+date: "2026-12-14"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## GITHUB LINK
+
+<https://github.com/ayahussein1/SURV727-FinalPaper.git>
+
+### Libraries
+
+```{r}
+library(jsonlite)
+library(tidyverse)
+library(quanteda)
+library(seededlda)
+library(sentimentr)
+library(tidytext)
+library(sentimentr)
+```
+
+### Topic Modeling
+
+Because LDA topic modeling results can vary between runs, representative posts are not included in the appendix; however, the topic model plots generated during the original analysis have been retained and are included for reference as images.
+
+#### Topic Modeling: Pre-Election
+
+Load data
+
+```{r}
+# Replace with the path to your local file
+politics_posts_b <- stream_in(file("r_politics_posts_b.jsonl"))
+```
+
+Pre-processing: Remove stop words and stemming
+
+```{r, eval=FALSE}
+# Remove symbols and URLs
+politics_posts_b <- politics_posts_b |>
+  mutate(
+    text_clean = coalesce(as.character(title), "") |>
+      str_remove_all("https?://\\S+|www\\.\\S+") |>
+      str_remove_all("@[[:alnum:]_]+")) |>
+  relocate(text_clean, .after = title)
+
+# Remove posts deleted or removed by moderators
+politics_posts_b <- politics_posts_b |>
+  filter(
+    !str_detect(
+      str_to_lower(text_clean),
+      "^\\s*\\[\\s*(removed|deleted)\\s+by\\s+moderator\\s*\\]\\s*$"
+    )
+  )
+
+# Create corpus
+posts_corpus <- corpus(
+  politics_posts_b,
+  docid_field = "id",
+  text_field = "text_clean")
+
+# Remove punctuation, symbols, emojis and numbers; tokenize
+posts_tokens <- tokens(
+  posts_corpus,
+  remove_punct = TRUE,
+  remove_numbers = TRUE,
+  remove_symbols = TRUE) |>
+  tokens_tolower()
+
+# Remove stopwords
+posts_tokens <- posts_tokens |>
+  tokens_remove(stopwords("english"))
+
+# Remove empty documents
+posts_tokens <- posts_tokens[ntoken(posts_tokens) > 0]
+```
+
+Latent Dirichlet Allocation (LDA): Divergence and perplexity
+
+```{r, eval=FALSE}
+# Create DFM
+posts_dfm <- dfm(posts_tokens)
+
+# Trim the DFM by document frequency (number of documents containing each word)
+minimumFrequency <- 1
+
+posts_dfm <- dfm_trim(
+  posts_dfm,
+  min_docfreq = minimumFrequency, # Keep words appearing in at least 1 post
+  max_docfreq = 999999)           # Set a high upper limit to retain common words
+
+# Test different numbers of topics (k)
+# Set the range of topic counts to test (k = number of topics)
+k_values <- seq(from = 2, to = 10, by = 1)
+
+# Create empty vectors to store the results for each model
+divergence_scores <- numeric(length(k_values)) # How distinct the topics are
+perplexity_scores <- numeric(length(k_values)) # How well the model predicts words
+
+# Set seed for reproducibility
+set.seed(100)
+
+# Fit an LDA model for each number of topics and calculate its scores
+for (i in seq_along(k_values)) {
+  k <- k_values[i]
+  cat("Testing k =", k, "...\n")
+
+  lda_model <- textmodel_lda(posts_dfm, k = k)
+
+  # Calculate and save each model's scores in vectors
+  divergence_scores[i] <- divergence(lda_model)
+  perplexity_scores[i] <- perplexity(lda_model)
+}
+
+# Store the scores for each number of topics in a data frame
+tuning_data <- data.frame(
+  k = k_values,
+  divergence = divergence_scores,
+  perplexity = perplexity_scores)
+
+# Reshape the data to make it easier to plot both metrics
+plot_data <- tuning_data |>
+  pivot_longer(
+    cols = c(divergence, perplexity),
+    names_to = "Metric", values_to = "Value")
+
+# Create the plot
+ggplot(plot_data, aes(x = k, y = Value, color = Metric)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2.5) +
+  facet_wrap(~ Metric, scales = "free_y", ncol = 1) +
+  scale_x_continuous(breaks = unique(plot_data$k)) +
+  scale_color_manual(values = c("divergence" = "#28a745", "perplexity" = "#dc3545")) +
+  labs(x = "Number of Topics (k)", y = "Metric") +
+  theme_minimal() +
+  theme(legend.position = "none", strip.text = element_text(face = "bold", size = 11))
+```
+
+Select number of topics: 4, 5, or 6
+
+```{r, eval=FALSE}
+# Set the selected number of topics
+optimal_k1 <- 4
+optimal_k2 <- 5
+optimal_k3 <- 6
+
+# Fit the final LDA models
+set.seed(100)
+rpoliticsb_model1 <- textmodel_lda(posts_dfm, k = optimal_k1)
+
+set.seed(100)
+rpoliticsb_model2 <- textmodel_lda(posts_dfm, k = optimal_k2)
+
+set.seed(100)
+rpoliticsb_model3 <- textmodel_lda(posts_dfm, k = optimal_k3)
+```
+
+Plot topics
+
+```{r, eval=FALSE}
+# Function to plot top 10 words by topic
+plot_topics <- function(model) {
+
+  beta_matrix <- as.data.frame(t(model$phi))
+  beta_matrix$word <- rownames(beta_matrix)
+
+  top_words <- beta_matrix |>
+    pivot_longer(
+      cols = starts_with("topic"),
+      names_to = "topic",
+      values_to = "beta") |>
+    group_by(topic) |>
+    slice_max(beta, n = 10, with_ties = FALSE) |>
+    ungroup()
+
+  top_words |>
+    ggplot(aes(
+      x = beta,
+      y = reorder_within(word, beta, topic),
+      fill = topic)) +
+    geom_col(show.legend = FALSE) +
+    scale_y_reordered() +
+    facet_wrap(~ topic, scales = "free_y") +
+    labs(
+      title = "Top Words by Topic (Beta Probabilities)",
+      x = "Word Probability (Beta)",
+      y = NULL) +
+    theme_minimal()
+}
+
+# Model 1: 4 topics
+plot_topics(rpoliticsb_model1)
+
+# Model 2: 5 topics
+plot_topics(rpoliticsb_model2)
+
+# Model 3: 6 topics
+plot_topics(rpoliticsb_model3)
+```
+
+```{r, echo=FALSE, out.width="80%"}
+knitr::include_graphics("surv727b4.png")
+```
+
+```{r, echo=FALSE, out.width="80%"}
+knitr::include_graphics("surv727b5.png")
+```
+
+```{r, echo=FALSE, out.width="80%"}
+knitr::include_graphics("surv727b6.png")
+```
+
+Representative posts
+
+```{r, eval=FALSE}
+# Function to extract representative posts
+get_representative_posts <- function(model, original_data) {
+
+  # Extract document-topic allocations
+  gamma_matrix <- as.data.frame(model$theta)
+
+  # Assign each post to its primary topic
+  doc_assignments <- data.frame(
+    document = rownames(gamma_matrix),
+    primary_topic = topics(model))
+
+  # Join topic assignments back to original posts
+  doc_assignments_topic_text <- left_join(
+    doc_assignments,
+    original_data,
+    by = join_by(document == id))
+
+  # Add document IDs
+  gamma_matrix$document <- rownames(gamma_matrix)
+
+  # Reshape topic probabilities
+  gamma_long <- gamma_matrix |>
+    pivot_longer(
+      cols = starts_with("topic"),
+      names_to = "topic",
+      values_to = "probability")
+
+  # Find the 3 most representative posts per topic
+  representative_posts <- gamma_long |>
+    group_by(topic) |>
+    slice_max(probability, n = 3, with_ties = FALSE) |>
+    left_join(
+      doc_assignments_topic_text,
+      by = join_by(document)) |>
+    select(topic, probability, title)
+
+  return(representative_posts)
+}
+
+# Model 1: 4 topics
+representative_posts_4 <- get_representative_posts(
+  rpoliticsb_model1, politics_posts_b)
+
+print(representative_posts_4, n = 12)
+
+# Model 2: 5 topics
+representative_posts_5 <- get_representative_posts(
+  rpoliticsb_model2, politics_posts_b)
+
+print(representative_posts_5, n = 15)
+
+# Model 3: 6 topics
+representative_posts_6 <- get_representative_posts(
+  rpoliticsb_model3, politics_posts_b)
+
+print(representative_posts_6, n = 18)
+```
+
+#### Topic Modeling: Post-Election
+
+Load data
+
+```{r}
+politics_posts_a <- stream_in(file("r_politics_posts_a.jsonl"))
+```
+
+Pre-processing: Remove stop words and stemming
+
+```{r, eval=FALSE}
+# Remove symbols and URLs
+politics_posts_a <- politics_posts_a |>
+  mutate(
+    text_clean = coalesce(as.character(title), "") |>
+      str_remove_all("https?://\\S+|www\\.\\S+") |>
+      str_remove_all("@[[:alnum:]_]+")) |>
+  relocate(text_clean, .after = title)
+
+# Remove posts deleted or removed by moderators
+politics_posts_a <- politics_posts_a |>
+  filter(
+    !str_detect(
+      str_to_lower(text_clean),
+      "^\\s*\\[\\s*(removed|deleted)\\s+by\\s+moderator\\s*\\]$"
+    )
+  )
+
+# Create corpus
+posts_a_corpus <- corpus(
+  politics_posts_a,
+  docid_field = "id",
+  text_field = "text_clean")
+
+# Remove punctuation, symbols, emojis and numbers; tokenize
+posts_a_tokens <- tokens(
+  posts_a_corpus,
+  remove_punct = TRUE,
+  remove_numbers = TRUE,
+  remove_symbols = TRUE) |>
+  tokens_tolower()
+
+# Remove stopwords
+posts_a_tokens <- posts_a_tokens |>
+  tokens_remove(stopwords("english"))
+
+# Remove empty documents
+posts_a_tokens <- posts_a_tokens[ntoken(posts_a_tokens) > 0]
+```
+
+Latent Dirichlet Allocation (LDA)
+
+```{r, eval=FALSE}
+# Create DFM
+posts_a_dfm <- dfm(posts_a_tokens)
+
+# Trim the DFM by document frequency (number of documents containing each word)
+minimumFrequency <- 1
+
+posts_a_dfm <- dfm_trim(
+  posts_a_dfm,
+  min_docfreq = minimumFrequency, # Keep words appearing in at least 1 post
+  max_docfreq = 999999)           # Set a high upper limit to retain common words
+
+# Test different numbers of topics (k)
+# Set the range of topic counts to test (k = number of topics)
+k_values <- seq(from = 2, to = 10, by = 1)
+
+# Create empty vectors to store the results for each model
+divergence_scores <- numeric(length(k_values)) # How distinct the topics are
+perplexity_scores <- numeric(length(k_values)) # How well the model predicts words
+
+# Set seed for reproducibility
+set.seed(100)
+
+# Fit an LDA model for each number of topics and calculate its scores
+for (i in seq_along(k_values)) {
+  k <- k_values[i]
+  cat("Testing k =", k, "...\n")
+
+  lda_model <- textmodel_lda(posts_a_dfm, k = k)
+
+  # Calculate and save each model's scores in vectors
+  divergence_scores[i] <- divergence(lda_model)
+  perplexity_scores[i] <- perplexity(lda_model)
+}
+
+# Store the scores for each number of topics in a data frame
+tuning_data <- data.frame(
+  k = k_values,
+  divergence = divergence_scores,
+  perplexity = perplexity_scores)
+
+# Reshape the data to make it easier to plot both metrics
+plot_data <- tuning_data |>
+  pivot_longer(
+    cols = c(divergence, perplexity),
+    names_to = "Metric", values_to = "Value")
+
+# Create the plot
+ggplot(plot_data, aes(x = k, y = Value, color = Metric)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2.5) +
+  facet_wrap(~ Metric, scales = "free_y", ncol = 1) +
+  scale_x_continuous(breaks = unique(plot_data$k)) +
+  scale_color_manual(values = c("divergence" = "#28a745", "perplexity" = "#dc3545")) +
+  labs(x = "Number of Topics (k)", y = "Metric") +
+  theme_minimal() +
+  theme(legend.position = "none", strip.text = element_text(face = "bold", size = 11))
+```
+
+Select number of topics: 4, 5, or 6
+
+```{r, eval=FALSE}
+# Set the selected number of topics
+optimal_k1 <- 4
+optimal_k2 <- 5
+optimal_k3 <- 6
+
+# Fit the final LDA models
+set.seed(100)
+rpoliticsa_model1 <- textmodel_lda(posts_a_dfm, k = optimal_k1)
+
+set.seed(100)
+rpoliticsa_model2 <- textmodel_lda(posts_a_dfm, k = optimal_k2)
+
+set.seed(100)
+rpoliticsa_model3 <- textmodel_lda(posts_a_dfm, k = optimal_k3)
+```
+
+Plot topics
+
+```{r, eval=FALSE}
+# Function to plot top 10 words by topic
+plot_topics <- function(model) {
+
+  beta_matrix <- as.data.frame(t(model$phi))
+  beta_matrix$word <- rownames(beta_matrix)
+
+  top_words <- beta_matrix |>
+    pivot_longer(
+      cols = starts_with("topic"),
+      names_to = "topic",
+      values_to = "beta") |>
+    group_by(topic) |>
+    slice_max(beta, n = 10, with_ties = FALSE) |>
+    ungroup()
+
+  top_words |>
+    ggplot(aes(
+      x = beta,
+      y = reorder_within(word, beta, topic),
+      fill = topic)) +
+    geom_col(show.legend = FALSE) +
+    scale_y_reordered() +
+    facet_wrap(~ topic, scales = "free_y") +
+    labs(
+      title = "Top Words by Topic (Beta Probabilities)",
+      x = "Word Probability (Beta)",
+      y = NULL) +
+    theme_minimal()
+}
+
+# Model 1: 4 topics
+plot_topics(rpoliticsa_model1)
+
+# Model 2: 5 topics
+plot_topics(rpoliticsa_model2)
+
+# Model 3: 6 topics
+plot_topics(rpoliticsa_model3)
+```
+
+```{r, echo=FALSE, out.width="80%"}
+knitr::include_graphics("surv727a4.png")
+```
+
+```{r, echo=FALSE, out.width="80%"}
+knitr::include_graphics("surv727a5.png")
+```
+
+```{r, echo=FALSE, out.width="80%"}
+knitr::include_graphics("surv727a6.png")
+```
+
+Representative posts
+
+```{r, eval=FALSE}
+# Function to extract representative posts
+get_representative_posts <- function(model, original_data) {
+
+  # Extract document-topic allocations
+  gamma_matrix <- as.data.frame(model$theta)
+
+  # Assign each post to its primary topic
+  doc_assignments <- data.frame(
+    document = rownames(gamma_matrix),
+    primary_topic = topics(model))
+
+  # Join topic assignments back to original posts
+  doc_assignments_topic_text <- left_join(
+    doc_assignments,
+    original_data,
+    by = join_by(document == id))
+
+  # Add document IDs
+  gamma_matrix$document <- rownames(gamma_matrix)
+
+  # Reshape topic probabilities
+  gamma_long <- gamma_matrix |>
+    pivot_longer(
+      cols = starts_with("topic"),
+      names_to = "topic",
+      values_to = "probability")
+
+  # Find the 3 most representative posts per topic
+  representative_posts <- gamma_long |>
+    group_by(topic) |>
+    slice_max(probability, n = 3, with_ties = FALSE) |>
+    left_join(
+      doc_assignments_topic_text,
+      by = join_by(document)) |>
+    select(topic, probability, title)
+
+  return(representative_posts)
+}
+
+# Model 1: 4 topics
+representative_posts_4 <- get_representative_posts(
+  rpoliticsa_model1, politics_posts_a)
+
+print(representative_posts_4, n = 12)
+
+# Model 2: 5 topics
+representative_posts_5 <- get_representative_posts(
+  rpoliticsa_model2, politics_posts_a)
+
+print(representative_posts_5, n = 15)
+
+# Model 3: 6 topics
+representative_posts_6 <- get_representative_posts(
+  rpoliticsa_model3, politics_posts_a)
+
+print(representative_posts_6, n = 18)
+```
+
+### Sentiment Analysis
+
+Below is all the code used for the sentiment analysis results. It includes the sreults of the code as well.
+
+#### Pre-election: r/politics
+
+Load data
+
+```{r, eval=FALSE}
+# Replace with the path to your local file
+politics_comments_b <- stream_in(file("r_politics_comments_b.jsonl"))
+```
+
+Run sentiment analysis
+
+```{r, eval=FALSE}
+# Clean the original Reddit comments
+politics_comments_b <- politics_comments_b |>
+  mutate(
+    comment_row = row_number(),
+    body_clean = coalesce(as.character(body), "") |>
+      str_remove_all("https?://\\S+|www\\.\\S+") |>
+      str_remove_all("@[[:alnum:]_]+") |>
+      str_squish()
+  )
+
+# Calculate sentiment scores for each comment using sentimentr
+sentiment_scores_b <- sentimentr::sentiment_by(
+  politics_comments_b$body_clean) |>
+  as_tibble() |>
+  transmute(
+    comment_row = row_number(),
+    word_count,
+    sd,
+    average_sentiment = ave_sentiment
+  )
+
+# Classify each comment based on its sentiment score
+sentiment_by_comment_b <- politics_comments_b |>
+  left_join(sentiment_scores_b, by = "comment_row") |>
+  mutate(
+    sentiment_label = case_when(
+      is.na(average_sentiment) ~ "no score",
+      average_sentiment > 0 ~ "positive",
+      average_sentiment < 0 ~ "negative",
+      TRUE ~ "neutral"
+    )
+  )
+
+# Summarize overall sentiment
+politics_sentiment_b <- sentiment_by_comment_b |>
+  summarise(
+    comments = n(),
+    mean_sentiment = mean(average_sentiment, na.rm = TRUE),
+    positive_percent = 100 * mean(sentiment_label == "positive"),
+    negative_percent = 100 * mean(sentiment_label == "negative"),
+    neutral_percent = 100 * mean(sentiment_label == "neutral"),
+    no_score_percent = 100 * mean(sentiment_label == "no score")
+  )
+
+politics_sentiment_b
+```
+
+#### Post-election: r/politics
+
+Load data
+
+```{r, eval=FALSE}
+# Replace with the path to your local file
+rpolitics_comments_a<-stream_in(file("r_politics_comments.jsonl"))
+```
+
+Run sentiment analysis
+
+```{r, eval=FALSE}
+sent_pol_a <- rpolitics_comments_a |> 
+  distinct(permalink, .keep_all = TRUE) |>
+  mutate(text_clean = body |> 
+           textclean::replace_html() |> 
+           textclean::replace_url())
+
+scores_pol_a <- sentimentr::sentiment_by(sentimentr::get_sentences(sent_pol_a$text_clean))
+sent_pol_a$ave_sentiment <- scores_pol_a$ave_sentiment
+sent_pol_a$word_count    <- scores_pol_a$word_count
+
+sent_pol_a <- sent_pol_a |>
+  mutate(sentiment_label = case_when(
+    ave_sentiment >  0.05 ~ "positive",
+    ave_sentiment < -0.05 ~ "negative",
+    TRUE                  ~ "neutral"))
+
+sent_pol_a |> count(sentiment_label) |> mutate(pct = n / sum(n))
+```
+
+#### Pre-election: r/Conservative
+
+Load data
+
+```{r}
+# Replace with the path to your local file
+conservative_comments_b <- stream_in(file("r_conservative_comments_b.jsonl"))
+```
+
+Run sentiment analysis
+
+```{r}
+# Clean the original Reddit comments
+conservative_comments_b <- conservative_comments_b |>
+  mutate(
+    comment_row = row_number(),
+    body_clean = coalesce(as.character(body), "") |>
+      str_remove_all("https?://\\S+|www\\.\\S+") |>
+      str_remove_all("@[[:alnum:]_]+") |>
+      str_squish()
+  )
+
+# Calculate sentiment scores for each comment using sentimentr
+sentiment_scores_b <- sentimentr::sentiment_by(
+  conservative_comments_b$body_clean) |>
+  as_tibble() |>
+  transmute(
+    comment_row = row_number(),
+    word_count,
+    sd,
+    average_sentiment = ave_sentiment
+  )
+
+# Classify each comment based on its sentiment score
+sentiment_by_comment_b <- conservative_comments_b |>
+  left_join(sentiment_scores_b, by = "comment_row") |>
+  mutate(
+    sentiment_label = case_when(
+      is.na(average_sentiment) ~ "no score",
+      average_sentiment > 0 ~ "positive",
+      average_sentiment < 0 ~ "negative",
+      TRUE ~ "neutral"
+    )
+  )
+
+# Summarize overall sentiment
+conservative_sentiment_b <- sentiment_by_comment_b |>
+  summarise(
+    comments = n(),
+    mean_sentiment = mean(average_sentiment, na.rm = TRUE),
+    positive_percent = 100 * mean(sentiment_label == "positive"),
+    negative_percent = 100 * mean(sentiment_label == "negative"),
+    neutral_percent = 100 * mean(sentiment_label == "neutral"),
+    no_score_percent = 100 * mean(sentiment_label == "no score")
+  )
+
+conservative_sentiment_b
+```
+
+#### Post-election: r/Conservative
+
+Load data
+
+```{r}
+# Replace with the path to your local file
+conservative_comments_a <- stream_in(file("r_conservative_comments_a.jsonl"))
+```
+
+Run sentiment analysis
+
+```{r}
+# Clean the original Reddit comments
+conservative_comments_a <- conservative_comments_a |>
+  mutate(
+    comment_row = row_number(),
+    body_clean = coalesce(as.character(body), "") |>
+      str_remove_all("https?://\\S+|www\\.\\S+") |>
+      str_remove_all("@[[:alnum:]_]+") |>
+      str_squish()
+  )
+
+# Calculate sentiment scores for each comment using sentimentr
+sentiment_scores_a <- sentimentr::sentiment_by(
+  conservative_comments_a$body_clean) |>
+  as_tibble() |>
+  transmute(
+    comment_row = row_number(),
+    word_count,
+    sd,
+    average_sentiment = ave_sentiment
+  )
+
+# Classify each comment based on its sentiment score
+sentiment_by_comment_a <- conservative_comments_a |>
+  left_join(sentiment_scores_a, by = "comment_row") |>
+  mutate(
+    sentiment_label = case_when(
+      is.na(average_sentiment) ~ "no score",
+      average_sentiment > 0 ~ "positive",
+      average_sentiment < 0 ~ "negative",
+      TRUE ~ "neutral"
+    )
+  )
+
+# Summarize overall sentiment
+conservative_sentiment_a <- sentiment_by_comment_a |>
+  summarise(
+    comments = n(),
+    mean_sentiment = mean(average_sentiment, na.rm = TRUE),
+    positive_percent = 100 * mean(sentiment_label == "positive"),
+    negative_percent = 100 * mean(sentiment_label == "negative"),
+    neutral_percent = 100 * mean(sentiment_label == "neutral"),
+    no_score_percent = 100 * mean(sentiment_label == "no score")
+  )
+
+conservative_sentiment_a
+```
+
+#### Pre-election: r/democrats
+
+Load data
+
+```{r}
+# Replace with the path to your local file
+rdemscomments_b<-stream_in(file("rdemscomments-b.jsonl"))
+```
+
+Run sentiment analysis
+
+```{r}
+sent_demsb <- rdemscomments_b |> 
+  distinct(permalink, .keep_all = TRUE) |>
+  mutate(text_clean = body |> textclean::replace_html() |> textclean::replace_url())
+
+scores_demsb <- sentimentr::sentiment_by(sentimentr::get_sentences(sent_demsb$text_clean))
+sent_demsb$ave_sentiment <- scores_demsb$ave_sentiment
+sent_demsb$word_count    <- scores_demsb$word_count
+
+sent_demsb <- sent_demsb |>
+  mutate(sentiment_label = case_when(
+    ave_sentiment >  0.05 ~ "positive",
+    ave_sentiment < -0.05 ~ "negative",
+    TRUE                  ~ "neutral"))
+
+sent_demsb |> count(sentiment_label) |> mutate(pct = n / sum(n))
+```
+
+#### Post-election: r/democrats
+
+Load data
+
+```{r}
+# Replace with the path to your local file
+rdemscomments_a<-stream_in(file("rdemscomments-a.jsonl"))
+```
+
+Run sentiment analysis
+
+```{r}
+sent_a_d <- rdemscomments_a |> 
+  distinct(permalink, .keep_all = TRUE) |>
+  mutate(text_clean = body |> textclean::replace_html() |> textclean::replace_url())
+
+scores_a_d <- sentimentr::sentiment_by(sentimentr::get_sentences(sent_a_d$text_clean))
+sent_a_d$ave_sentiment <- scores_a_d$ave_sentiment
+sent_a_d$word_count    <- scores_a_d$word_count
+
+sent_a_d <- sent_a_d |>
+  mutate(sentiment_label = case_when(
+    ave_sentiment >  0.05 ~ "positive",
+    ave_sentiment < -0.05 ~ "negative",
+    TRUE                  ~ "neutral"))
+
+sent_a_d |> count(sentiment_label) |> mutate(pct = n / sum(n))
+```
